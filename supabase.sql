@@ -171,7 +171,7 @@ drop policy if exists "Allow room-scoped select on updates" on public.texspace_u
 drop policy if exists "Allow room-scoped insert on updates" on public.texspace_updates;
 
 -- (Политик нет = доступ только через service/DB-роль. Это и требуется.)
-
+ 
 -- 7. Старые RPC-функции v1 больше не нужны (доступ шёл через security definer
 --    функции с anon-грантами — это дыра). Удаляем, если существуют:
 drop function if exists public.texspace_get_updates(uuid, bigint);
