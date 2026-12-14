@@ -51,6 +51,44 @@ create table if not exists public.texspace_rooms (
   updated_at timestamptz not null default now()
 );
 
+-- 3a. PRE-MIGRATION CLEANUP (важно для баз со старой схемой v1) -----------------
+-- Проблема: старые RLS-политики v1 (например "Allow select on texspace_updates",
+-- у которых условие USING (room_id is not null)) зависят от колонок, тип которых
+-- меняется ниже. PostgreSQL запрещает ALTER COLUMN TYPE, пока от колонки зависит
+-- политика: ERROR 0A000 "cannot alter type of a column used in a policy definition".
+-- Решение: СНАЧАЛА снимаем ВСЕ политики со старых таблиц (любые имена),
+-- затем меняем типы, а RLS включаем заново в разделе 6 (deny-by-default).
+
+do $$
+declare
+  p record;
+  f record;
+begin
+  -- 1) drop every policy on TeXSpace tables, whatever its name
+  for p in
+    select policyname, tablename
+    from pg_policies
+    where schemaname = 'public'
+      and tablename in (
+        'texspace_rooms', 'texspace_updates', 'texspace_users',
+        'texspace_sessions', 'texspace_members'
+      )
+  loop
+    execute format('drop policy if exists %I on public.%I', p.policyname, p.tablename);
+  end loop;
+
+  -- 2) drop legacy v1 RPC helpers (security definer + anon grants) if any remain
+  for f in
+    select proname, pg_get_function_identity_arguments(oid) as args
+    from pg_proc
+    where pronamespace = 'public'::regnamespace
+      and proname like 'texspace_%'
+  loop
+    execute format('drop function if exists public.%I(%s)', f.proname, f.args);
+  end loop;
+end
+$$;
+
 -- Миграция со старой схемы v1 (uuid id, FK с texspace_updates, name NOT NULL, без owner_id).
 -- ВАЖНО: тип rooms.id нельзя менять, пока на него ссылается FK из texspace_updates,
 -- поэтому сначала снимаем FK, конвертируем оба столбца, затем возвращаем FK.
@@ -156,27 +194,14 @@ alter table public.texspace_rooms enable row level security;
 alter table public.texspace_members enable row level security;
 alter table public.texspace_updates enable row level security;
 
--- Убираем старые открытые политики v1, если они остались:
-drop policy if exists "Allow select on texspace_rooms" on public.texspace_rooms;
-drop policy if exists "Allow insert on texspace_rooms" on public.texspace_rooms;
-drop policy if exists "Allow update on texspace_rooms" on public.texspace_rooms;
-drop policy if exists "Allow select on texspace_updates" on public.texspace_updates;
-drop policy if exists "Allow insert on texspace_updates" on public.texspace_updates;
-drop policy if exists "Allow all on texspace_rooms" on public.texspace_rooms;
-drop policy if exists "Allow all on texspace_updates" on public.texspace_updates;
-drop policy if exists "Allow public read of rooms" on public.texspace_rooms;
-drop policy if exists "Allow public insert of rooms" on public.texspace_rooms;
-drop policy if exists "Allow public update of rooms" on public.texspace_rooms;
-drop policy if exists "Allow room-scoped select on updates" on public.texspace_updates;
-drop policy if exists "Allow room-scoped insert on updates" on public.texspace_updates;
+-- Старые политики v1 уже сняты в разделе 3a (до смены типов колонок).
+-- Политик намеренно нет = доступ только через DB-роль (Next.js API).
 
 -- (Политик нет = доступ только через service/DB-роль. Это и требуется.)
 
--- 7. Старые RPC-функции v1 больше не нужны (доступ шёл через security definer
---    функции с anon-грантами — это дыра). Удаляем, если существуют:
-drop function if exists public.texspace_get_updates(uuid, bigint);
-drop function if exists public.texspace_append_update(uuid, text, text);
-drop function if exists public.texspace_save_snapshot(uuid, text, text, bigint);
+-- 7. Старые RPC-функции v1 (texspace_get_updates / texspace_append_update /
+--    texspace_save_snapshot) уже удалены динамически в разделе 3a — они были
+--    security definer с грантами для anon (дыра) и не нужны в v2.
 
 -- 8. Realtime -------------------------------------------------------------------
 -- Broadcast-каналы (yjs-update / awareness) НЕ требуют добавления таблиц
