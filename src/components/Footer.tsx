@@ -86,7 +86,7 @@ export default function Footer({
           {syncState === "offline" && (
             <>
               <CloudOff className="h-3 w-3 text-neutral-500" />
-              <span className="text-neutral-500">Offline (IndexedDB saved)</span>
+              <span className="text-neutral-500">Offline (local cache saved)</span>
             </>
           )}
         </div>

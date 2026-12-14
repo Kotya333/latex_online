@@ -1,9 +1,19 @@
-type UpdateListener = (update: { id: number; updateB64: string; clientId?: string }) => void;
+type RoomEvent =
+  | { type: "update"; id: number; updateB64: string; clientId?: string }
+  | { type: "presence"; clientId: string; userId: string; username: string; color: string }
+  | { type: "cursor"; clientId: string; userId: string; username: string; color: string; cursor?: { anchor: number; head: number } | null; compiling?: boolean };
 
+type RoomListener = (event: RoomEvent) => void;
+
+/**
+ * In-memory pub/sub for SSE. Only effective when the app runs as a single
+ * long-lived Node process (e.g. `next start` on a VM / Docker). On Vercel
+ * serverless the client primarily relies on Supabase Realtime + polling.
+ */
 class RoomEventHub {
-  private listeners: Map<string, Set<UpdateListener>> = new Map();
+  private listeners: Map<string, Set<RoomListener>> = new Map();
 
-  subscribe(roomId: string, listener: UpdateListener): () => void {
+  subscribe(roomId: string, listener: RoomListener): () => void {
     if (!this.listeners.has(roomId)) {
       this.listeners.set(roomId, new Set());
     }
@@ -20,12 +30,12 @@ class RoomEventHub {
     };
   }
 
-  emit(roomId: string, update: { id: number; updateB64: string; clientId?: string }) {
+  emit(roomId: string, event: RoomEvent) {
     const roomSet = this.listeners.get(roomId);
     if (roomSet) {
       for (const listener of roomSet) {
         try {
-          listener(update);
+          listener(event);
         } catch (err) {
           console.error("Error invoking SSE listener:", err);
         }

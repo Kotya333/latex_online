@@ -1,27 +1,57 @@
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 
-const databaseUrl = process.env.DATABASE_URL;
+function createPool(): Pool {
+  const databaseUrl = process.env.DATABASE_URL;
 
-if (!databaseUrl) {
-  throw new Error("DATABASE_URL is required");
+  if (!databaseUrl) {
+    throw new Error("DATABASE_URL is required");
+  }
+
+  const isLocal =
+    databaseUrl.includes("localhost") || databaseUrl.includes("127.0.0.1");
+
+  return new Pool({
+    connectionString: databaseUrl,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
 }
 
 const globalForDb = globalThis as typeof globalThis & {
-  __arenaNextJsPostgresqlPool?: Pool;
+  __texspacePool?: Pool;
 };
 
-export const pool =
-  globalForDb.__arenaNextJsPostgresqlPool ??
-  new Pool({
-    connectionString: databaseUrl,
-    ssl: databaseUrl.includes("localhost")
-      ? false
-      : { rejectUnauthorized: false },
-  });
+let poolInstance: Pool | undefined;
 
-if (process.env.NODE_ENV !== "production") {
-  globalForDb.__arenaNextJsPostgresqlPool = pool;
+function getPool(): Pool {
+  if (!poolInstance) {
+    poolInstance = globalForDb.__texspacePool ?? createPool();
+    if (process.env.NODE_ENV !== "production") {
+      globalForDb.__texspacePool = poolInstance;
+    }
+  }
+  return poolInstance;
 }
 
-export const db = drizzle(pool);
+export type Database = ReturnType<typeof drizzle>;
+
+let dbInstance: Database | undefined;
+
+/**
+ * Lazily creates the pool/drizzle instance so that the module itself can be
+ * imported during `next build` (e.g. for route analysis) without DATABASE_URL.
+ */
+export function getDb(): Database {
+  if (!dbInstance) {
+    dbInstance = drizzle(getPool());
+  }
+  return dbInstance;
+}
+
+export const db: Database = new Proxy({} as Database, {
+  get(_target, prop) {
+    const instance = getDb();
+    const value = (instance as unknown as Record<PropertyKey, unknown>)[prop];
+    return typeof value === "function" ? value.bind(instance) : value;
+  },
+});

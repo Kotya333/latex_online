@@ -1,97 +1,65 @@
 "use client";
 
 import React, { useState } from "react";
-import { UserPresence, SupabaseConfig } from "@/lib/types";
-import {
-  X,
-  Settings,
-  Database,
-  User,
-  Download,
-  Check,
-  FileCode,
-  Archive,
-  ExternalLink,
-  Shield,
-} from "lucide-react";
+import { AuthUser } from "@/lib/types";
+import { CURSOR_COLORS } from "@/lib/colors";
+import { X, Settings, User, Archive, Check, Shield } from "lucide-react";
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
-  currentUser: UserPresence;
-  onUpdateUser: (user: UserPresence) => void;
-  supabaseConfig: SupabaseConfig;
-  onUpdateSupabaseConfig: (config: SupabaseConfig) => void;
+  user: AuthUser;
+  onUpdateUser: (color: string) => void | Promise<void>;
+  roomId: string;
 }
-
-const COLOR_OPTIONS = [
-  { color: "#3b82f6", colorLight: "rgba(59, 130, 246, 0.2)", label: "Blue" },
-  { color: "#10b981", colorLight: "rgba(16, 185, 129, 0.2)", label: "Emerald" },
-  { color: "#8b5cf6", colorLight: "rgba(139, 92, 246, 0.2)", label: "Purple" },
-  { color: "#f59e0b", colorLight: "rgba(245, 158, 11, 0.2)", label: "Amber" },
-  { color: "#ec4899", colorLight: "rgba(236, 72, 153, 0.2)", label: "Pink" },
-  { color: "#06b6d4", colorLight: "rgba(6, 182, 212, 0.2)", label: "Cyan" },
-  { color: "#ef4444", colorLight: "rgba(239, 68, 68, 0.2)", label: "Red" },
-  { color: "#14b8a6", colorLight: "rgba(20, 184, 166, 0.2)", label: "Teal" },
-];
 
 export default function SettingsModal({
   isOpen,
   onClose,
-  currentUser,
+  user,
   onUpdateUser,
-  supabaseConfig,
-  onUpdateSupabaseConfig,
+  roomId,
 }: SettingsModalProps) {
-  const [name, setName] = useState(currentUser.name);
-  const [selectedColor, setSelectedColor] = useState(currentUser.color);
-  const [sbUrl, setSbUrl] = useState(supabaseConfig.url);
-  const [sbAnonKey, setSbAnonKey] = useState(supabaseConfig.anonKey);
-  const [sbEnabled, setSbEnabled] = useState(supabaseConfig.enabled);
+  const [selectedColor, setSelectedColor] = useState(user.color);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleSave = () => {
-    const colorObj =
-      COLOR_OPTIONS.find((c) => c.color === selectedColor) || COLOR_OPTIONS[0];
-
-    onUpdateUser({
-      ...currentUser,
-      name: name.trim() || currentUser.name,
-      color: colorObj.color,
-      colorLight: colorObj.colorLight,
-    });
-
-    onUpdateSupabaseConfig({
-      url: sbUrl.trim(),
-      anonKey: sbAnonKey.trim(),
-      enabled: sbEnabled && Boolean(sbUrl.trim() && sbAnonKey.trim()),
-    });
-
-    setSavedSuccess(true);
-    setTimeout(() => {
-      setSavedSuccess(false);
-      onClose();
-    }, 600);
-  };
-
-  const handleDownloadSql = () => {
-    window.open("/supabase.sql", "_blank");
+  const handleSave = async () => {
+    if (isSaving) return;
+    setIsSaving(true);
+    try {
+      if (selectedColor !== user.color) {
+        await onUpdateUser(selectedColor);
+      }
+      setSavedSuccess(true);
+      setTimeout(() => {
+        setSavedSuccess(false);
+        onClose();
+      }, 600);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleDownloadZip = () => {
-    window.location.href = "/api/export-zip";
+    const a = document.createElement("a");
+    a.href = `/api/export-zip?room=${encodeURIComponent(roomId)}`;
+    a.download = "texspace-project.zip";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg rounded-xl border border-neutral-800 bg-[#141414] p-5 shadow-2xl text-neutral-200">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-md rounded-xl border border-neutral-800 bg-[#141414] p-5 text-neutral-200 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-neutral-800/80 pb-3">
           <div className="flex items-center space-x-2">
             <Settings className="h-4 w-4 text-neutral-400" />
-            <h3 className="text-sm font-semibold text-white">TeXSpace Settings</h3>
+            <h3 className="text-sm font-semibold text-white">Settings</h3>
           </div>
           <button
             type="button"
@@ -102,129 +70,82 @@ export default function SettingsModal({
           </button>
         </div>
 
-        {/* Content */}
-        <div className="mt-4 space-y-5 text-xs">
-          {/* Section 1: User Profile */}
-          <div className="space-y-3 rounded-lg bg-neutral-900/40 p-3.5 border border-neutral-800/80">
+        <div className="mt-4 space-y-4 text-xs">
+          {/* Profile */}
+          <div className="space-y-3 rounded-lg border border-neutral-800/80 bg-neutral-900/40 p-3.5">
             <div className="flex items-center space-x-1.5 font-semibold text-neutral-200">
               <User className="h-3.5 w-3.5 text-neutral-400" />
-              <span>Collaborator Identity & Cursor</span>
+              <span>Your identity in this room</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-[11px] text-neutral-400">Display Name</label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="h-8 w-full rounded bg-[#0a0a0a] px-2.5 text-xs text-white border border-neutral-800 outline-none focus:border-neutral-600"
-                  placeholder="Your Name"
-                />
+            <div className="flex items-center space-x-3">
+              <div
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[11px] font-bold text-white ring-2 ring-neutral-800"
+                style={{ backgroundColor: selectedColor }}
+              >
+                {user.username.slice(0, 2).toUpperCase()}
               </div>
-
               <div>
-                <label className="mb-1 block text-[11px] text-neutral-400">Cursor Color</label>
-                <div className="flex items-center space-x-1.5 pt-1">
-                  {COLOR_OPTIONS.map((c) => (
-                    <button
-                      key={c.color}
-                      type="button"
-                      onClick={() => setSelectedColor(c.color)}
-                      style={{ backgroundColor: c.color }}
-                      className={`h-6 w-6 rounded-full transition-transform ${
-                        selectedColor === c.color
-                          ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-neutral-900"
-                          : "opacity-70 hover:opacity-100"
-                      }`}
-                      title={c.label}
-                    />
-                  ))}
+                <div className="text-sm font-medium text-white">{user.username}</div>
+                <div className="text-[11px] text-neutral-500">
+                  Colleagues see this name next to your cursor
                 </div>
               </div>
             </div>
-          </div>
 
-          {/* Section 2: Supabase Cloud Storage */}
-          <div className="space-y-3 rounded-lg bg-neutral-900/40 p-3.5 border border-neutral-800/80">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center space-x-1.5 font-semibold text-neutral-200">
-                <Database className="h-3.5 w-3.5 text-neutral-400" />
-                <span>Supabase Cloud Integration</span>
-              </div>
-              <label className="flex items-center space-x-2 cursor-pointer">
-                <span className="text-[11px] text-neutral-400">Enable</span>
-                <input
-                  type="checkbox"
-                  checked={sbEnabled}
-                  onChange={(e) => setSbEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-neutral-700 bg-neutral-900 text-white accent-neutral-300"
-                />
-              </label>
-            </div>
-
-            <p className="text-[11px] text-neutral-400 leading-normal">
-              By default, TeXSpace uses the built-in PostgreSQL database and WebRTC/SSE sync.
-              You can optionally connect your own Supabase project using its Publishable Key.
-            </p>
-
-            <div className="space-y-2">
-              <div>
-                <label className="mb-1 block text-[11px] text-neutral-400">Supabase Project URL</label>
-                <input
-                  type="text"
-                  value={sbUrl}
-                  onChange={(e) => setSbUrl(e.target.value)}
-                  placeholder="https://xyzcompany.supabase.co"
-                  className="h-8 w-full rounded bg-[#0a0a0a] px-2.5 font-mono text-[11px] text-white border border-neutral-800 outline-none focus:border-neutral-600"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11px] text-neutral-400">
-                  Publishable Key (sb_publishable_... / anon key)
-                </label>
-                <input
-                  type="password"
-                  value={sbAnonKey}
-                  onChange={(e) => setSbAnonKey(e.target.value)}
-                  placeholder="sb_publishable_..."
-                  className="h-8 w-full rounded bg-[#0a0a0a] px-2.5 font-mono text-[11px] text-white border border-neutral-800 outline-none focus:border-neutral-600"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center space-x-2 pt-1">
-              <button
-                type="button"
-                onClick={handleDownloadSql}
-                className="flex items-center space-x-1 rounded bg-neutral-800 px-2.5 py-1 text-[11px] text-neutral-300 hover:bg-neutral-700 hover:text-white transition-colors border border-neutral-700"
-              >
-                <FileCode className="h-3 w-3" />
-                <span>View / Download supabase.sql</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Section 3: Project Export */}
-          <div className="flex items-center justify-between rounded-lg bg-neutral-900/40 p-3 border border-neutral-800/80">
             <div>
-              <div className="font-semibold text-neutral-200">Export Complete Project</div>
+              <label className="mb-1.5 block text-[11px] text-neutral-400">
+                Cursor color
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {CURSOR_COLORS.map((c) => (
+                  <button
+                    key={c.color}
+                    type="button"
+                    onClick={() => setSelectedColor(c.color)}
+                    style={{ backgroundColor: c.color }}
+                    className={`h-6 w-6 rounded-full transition-transform ${
+                      selectedColor === c.color
+                        ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-neutral-900"
+                        : "opacity-70 hover:opacity-100"
+                    }`}
+                    title={c.label}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Export */}
+          <div className="flex items-center justify-between rounded-lg border border-neutral-800/80 bg-neutral-900/40 p-3">
+            <div>
+              <div className="font-semibold text-neutral-200">Export project</div>
               <p className="text-[11px] text-neutral-400">
-                Download the complete source code as a ZIP archive.
+                Download the .tex source as a ZIP archive.
               </p>
             </div>
             <button
               type="button"
               onClick={handleDownloadZip}
-              className="flex items-center space-x-1.5 rounded bg-neutral-800 px-3 py-1.5 font-medium text-neutral-200 hover:bg-neutral-700 hover:text-white transition-colors border border-neutral-700"
+              className="flex items-center space-x-1.5 rounded border border-neutral-700 bg-neutral-800 px-3 py-1.5 font-medium text-neutral-200 transition-colors hover:bg-neutral-700 hover:text-white"
             >
               <Archive className="h-3.5 w-3.5" />
-              <span>Download ZIP</span>
+              <span>ZIP</span>
             </button>
           </div>
 
-          {/* Save Button */}
+          {/* Info */}
+          <div className="flex items-start space-x-2 rounded-lg border border-neutral-800/80 bg-neutral-900/40 p-3 text-[11px] leading-relaxed text-neutral-400">
+            <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span>
+              PDF compilation runs only for the person who presses{" "}
+              <span className="font-semibold text-neutral-200">Compile</span>.
+              PDFs are never shared with other room members — only you see the
+              result of your build.
+            </span>
+          </div>
+
+          {/* Save */}
           <div className="flex items-center justify-end space-x-2 border-t border-neutral-800/80 pt-3">
             <button
               type="button"
@@ -236,10 +157,11 @@ export default function SettingsModal({
             <button
               type="button"
               onClick={handleSave}
-              className="flex items-center space-x-1.5 rounded bg-white px-4 py-1.5 font-medium text-black hover:bg-neutral-200 active:scale-95 transition-all"
+              disabled={isSaving}
+              className="flex items-center space-x-1.5 rounded bg-white px-4 py-1.5 font-medium text-black transition-all hover:bg-neutral-200 active:scale-95 disabled:opacity-50"
             >
               {savedSuccess ? <Check className="h-3.5 w-3.5" /> : null}
-              <span>{savedSuccess ? "Saved!" : "Save Changes"}</span>
+              <span>{savedSuccess ? "Saved!" : "Save changes"}</span>
             </button>
           </div>
         </div>

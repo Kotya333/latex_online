@@ -124,7 +124,7 @@ export async function POST(req: NextRequest) {
         headers: {
           "Content-Type": "application/pdf",
           "Content-Disposition": "inline; filename=document.pdf",
-          "Cache-Control": "public, max-age=3600",
+          "Cache-Control": "no-store",
         },
       });
     }
@@ -140,7 +140,7 @@ export async function POST(req: NextRequest) {
           headers: {
             "Content-Type": "application/pdf",
             "Content-Disposition": "inline; filename=document.pdf",
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "no-store",
           },
         });
       }

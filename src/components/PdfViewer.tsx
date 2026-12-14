@@ -34,14 +34,17 @@ export default function PdfViewer({
   const hasErrors = compileResult && !compileResult.success;
   const issues = compileResult?.issues || [];
 
-  // Automatically switch to log tab if compilation failed
-  React.useEffect(() => {
+  // Automatically switch tabs when a new compile result arrives
+  // (React-endorsed "adjust state when a prop changes" pattern)
+  const [lastResult, setLastResult] = useState(compileResult);
+  if (compileResult !== lastResult) {
+    setLastResult(compileResult);
     if (hasErrors) {
       setActiveTab("log");
     } else if (compileResult?.pdfUrl) {
       setActiveTab("preview");
     }
-  }, [compileResult, hasErrors]);
+  }
 
   const handleZoomIn = () => setZoom((z) => Math.min(z + 15, 200));
   const handleZoomOut = () => setZoom((z) => Math.max(z - 15, 50));

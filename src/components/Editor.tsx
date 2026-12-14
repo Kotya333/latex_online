@@ -33,15 +33,16 @@ export default function Editor({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
 
-  // Keep onCompile in ref to avoid re-instantiating editor
+  // Keep latest callbacks in refs so the editor is never re-instantiated
   const onCompileRef = useRef(onCompile);
-  onCompileRef.current = onCompile;
-
   const onCursorChangeRef = useRef(onCursorChange);
-  onCursorChangeRef.current = onCursorChange;
-
   const onContentChangeRef = useRef(onContentChange);
-  onContentChangeRef.current = onContentChange;
+
+  useEffect(() => {
+    onCompileRef.current = onCompile;
+    onCursorChangeRef.current = onCursorChange;
+    onContentChangeRef.current = onContentChange;
+  });
 
   useEffect(() => {
     if (!containerRef.current) return;

@@ -2,8 +2,9 @@
 
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import * as Y from "yjs";
-import { Awareness } from "y-protocols/awareness";
+import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from "y-protocols/awareness";
 import { EditorView } from "@codemirror/view";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import Header from "./Header";
 import Editor from "./Editor";
 import EditorToolbar from "./EditorToolbar";
@@ -12,45 +13,55 @@ import Footer from "./Footer";
 import ShareModal from "./ShareModal";
 import SettingsModal from "./SettingsModal";
 import TemplatesModal from "./TemplatesModal";
-import { UserPresence, CompileResult, SupabaseConfig } from "@/lib/types";
-import { getOrCreateUser, saveUser } from "@/lib/user";
-import { getSupabaseConfig, saveSupabaseConfig, createOptionalSupabaseClient } from "@/lib/supabase-client";
+import {
+  AuthUser,
+  UserPresence,
+  RoomMember,
+  CompileResult,
+} from "@/lib/types";
+import { colorLightFor } from "@/lib/colors";
 import { uint8ArrayToBase64, base64ToUint8Array } from "@/lib/codec";
 import { DEFAULT_LATEX_CODE, LatexTemplate } from "@/lib/templates";
+import { joinRoomRealtime, broadcastEvent } from "@/lib/supabase-client";
 
-export default function TeXSpaceApp() {
-  const [roomId, setRoomId] = useState<string>("");
-  const [roomName, setRoomName] = useState<string>("Main Document");
-  const [currentUser, setCurrentUser] = useState<UserPresence>({
-  id: "default",
-  name: "Collaborator",
-  color: "#3b82f6",
-  colorLight: "rgba(59, 130, 246, 0.2)",
-});
+interface TeXSpaceAppProps {
+  roomId: string;
+  user: AuthUser;
+  onUserUpdated: (user: AuthUser) => void;
+  onExit: () => void;
+}
 
-useEffect(() => {
-  const user = getOrCreateUser();
-  setCurrentUser(user);
-  clientIdRef.current = user.id;
-  if (awarenessRef.current) {
-    awarenessRef.current.setLocalStateField("user", {
-      id: user.id,
-      name: user.name,
-      color: user.color,
-      colorLight: user.colorLight,
-    });
-  }
-}, []);
+const MAX_PENDING_UPDATES = 500;
+const POLL_INTERVAL_MS = 2500;
+const CURSOR_SEND_THROTTLE_MS = 60;
 
-const [peers, setPeers] = useState<UserPresence[]>([]);
+export default function TeXSpaceApp({
+  roomId,
+  user,
+  onUserUpdated,
+  onExit,
+}: TeXSpaceAppProps) {
+  const [roomName, setRoomName] = useState<string>("Untitled Document");
+  const [peers, setPeers] = useState<UserPresence[]>([]);
+  const [members, setMembers] = useState<RoomMember[]>([]);
 
-  const [connectionStatus, setConnectionStatus] = useState<"connected" | "connecting" | "offline">("connecting");
+  const [connectionStatus, setConnectionStatus] = useState<
+    "connected" | "connecting" | "offline"
+  >("connecting");
   const [syncState, setSyncState] = useState<"synced" | "saving" | "offline">("synced");
 
-  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({
+    line: 1,
+    col: 1,
+  });
   const [wordCount, setWordCount] = useState<number>(0);
+  // Yjs objects exposed to render via state (refs are read-only in render)
+  const [editorCore, setEditorCore] = useState<{
+    ytext: Y.Text;
+    awareness: Awareness;
+  } | null>(null);
 
-  // Compilation state
+  // Compilation state — strictly local to the user who pressed Compile
   const [isCompiling, setIsCompiling] = useState<boolean>(false);
   const [compileResult, setCompileResult] = useState<CompileResult | null>(null);
 
@@ -62,38 +73,61 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isTemplatesOpen, setIsTemplatesOpen] = useState<boolean>(false);
 
-  // Supabase config
-  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(getSupabaseConfig);
-
   // Yjs refs
   const ydocRef = useRef<Y.Doc | null>(null);
   const ytextRef = useRef<Y.Text | null>(null);
   const awarenessRef = useRef<Awareness | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
-  const clientIdRef = useRef<string>(currentUser.id);
 
-  // Debounce ref for cloud snapshot saves
-  const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // Stable client id for this tab/session — generated lazily inside the effect
+  const clientIdRef = useRef<string>("");
 
-  // Initialize Room ID from query param or generate new UUID
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const supabaseReadyRef = useRef<boolean>(false);
+
+  // Sync bookkeeping refs
+  const lastUpdateIdRef = useRef<number>(0);
+  const pendingUpdatesRef = useRef<string[]>([]);
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCursorSentRef = useRef<number>(0);
+  const membersSigRef = useRef<string>("");
+
+  // Keep latest props in refs for long-lived closures (synced after render)
+  const userRef = useRef(user);
+  const isCompilingRef = useRef(isCompiling);
+
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    userRef.current = user;
+    isCompilingRef.current = isCompiling;
+  }, [user, isCompiling]);
 
-    const params = new URLSearchParams(window.location.search);
-    let id = params.get("room");
-
-    if (!id) {
-      id = crypto.randomUUID();
-      const newUrl = `${window.location.pathname}?room=${id}`;
-      window.history.replaceState(null, "", newUrl);
-    }
-
-    setRoomId(id);
+  const buildLocalUser = useCallback((u: AuthUser) => {
+    return {
+      id: u.id,
+      name: u.username,
+      color: u.color,
+      colorLight: colorLightFor(u.color),
+    };
   }, []);
 
-  // Initialize Yjs, awareness, BroadcastChannel, and server sync
+  // -------------------------------------------------------------------------
+  // Main effect: Yjs doc, awareness, realtime channels, persistence, polling
+  // -------------------------------------------------------------------------
   useEffect(() => {
     if (!roomId) return;
+
+    let disposed = false;
+
+    if (!clientIdRef.current) {
+      try {
+        clientIdRef.current =
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `client-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      } catch {
+        clientIdRef.current = `client-${Date.now().toString(36)}`;
+      }
+    }
 
     const ydoc = new Y.Doc();
     const ytext = ydoc.getText("codemirror");
@@ -103,228 +137,511 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
     ytextRef.current = ytext;
     awarenessRef.current = awareness;
 
-    // Set awareness local state
-    awareness.setLocalStateField("user", {
-      id: currentUser.id,
-      name: currentUser.name,
-      color: currentUser.color,
-      colorLight: currentUser.colorLight,
-    });
+    lastUpdateIdRef.current = 0;
+    pendingUpdatesRef.current = [];
+    membersSigRef.current = "";
+    supabaseReadyRef.current = false;
 
-    // Update peers state on awareness changes
+    awareness.setLocalStateField("user", buildLocalUser(userRef.current));
+
+    // --- Peers from awareness ------------------------------------------------
     const handleAwarenessChange = () => {
+      if (disposed) return;
       const states = awareness.getStates();
-      const remotePeers: UserPresence[] = [];
+      const remote: UserPresence[] = [];
 
       states.forEach((state, clientID) => {
-        if (clientID !== ydoc.clientID && state.user) {
-          remotePeers.push(state.user as UserPresence);
-        }
+        if (clientID === ydoc.clientID) return;
+        const u = state?.user as
+          | { id?: string; name?: string; color?: string; colorLight?: string; compiling?: boolean }
+          | undefined;
+        if (!u || !u.id || !u.name || !u.color) return;
+        remote.push({
+          id: u.id,
+          name: u.name,
+          color: u.color,
+          colorLight: u.colorLight || colorLightFor(u.color),
+          compiling: Boolean(u.compiling),
+        });
       });
 
-      setPeers(remotePeers);
+      // De-duplicate peers by user id (keep first)
+      const seen = new Set<string>();
+      const unique = remote.filter((p) => {
+        if (seen.has(p.id)) return false;
+        seen.add(p.id);
+        return true;
+      });
+
+      setPeers(unique);
     };
 
     awareness.on("change", handleAwarenessChange);
 
-    // Channel 1: Local BroadcastChannel for instant multi-tab sync
+    // --- Outbound awareness via Supabase Realtime ----------------------------
+    const handleAwarenessUpdate = (
+      changes: { added: number[]; updated: number[]; removed: number[] },
+      origin: unknown
+    ) => {
+      if (origin === "supabase-awareness") return;
+
+      const changedClients = [...changes.added, ...changes.updated, ...changes.removed];
+      if (changedClients.length === 0) return;
+
+      // Only broadcast our own client state
+      if (!changedClients.includes(ydoc.clientID)) return;
+
+      const encoded = encodeAwarenessUpdate(awareness, [ydoc.clientID]);
+      broadcastEvent(channelRef.current, "awareness", {
+        awarenessB64: uint8ArrayToBase64(encoded),
+        sender: clientIdRef.current,
+      });
+    };
+
+    awareness.on("update", handleAwarenessUpdate);
+
+    // --- Tabs via BroadcastChannel (same browser, instant) --------------------
     let bc: BroadcastChannel | null = null;
     try {
-      bc = new BroadcastChannel(`texspace_room_${roomId}`);
-
+      bc = new BroadcastChannel(`texspace_tab_${roomId}`);
       bc.onmessage = (event) => {
         const data = event.data;
-        if (!data || typeof data !== "object") return;
+        if (!data || typeof data !== "object" || data.sender === clientIdRef.current) return;
 
-        if (data.type === "update" && data.update && data.senderId !== clientIdRef.current) {
-          const updateBytes = base64ToUint8Array(data.update);
-          Y.applyUpdate(ydoc, updateBytes, "broadcast");
-        } else if (data.type === "awareness" && data.states && data.senderId !== clientIdRef.current) {
-          // Sync remote awareness state
-          data.states.forEach(([cid, state]: [number, Record<string, unknown>]) => {
-            if (cid !== ydoc.clientID) {
-              awareness.setLocalStateField("user", currentUser);
-            }
-          });
+        if (data.type === "update" && data.updateB64) {
+          try {
+            Y.applyUpdate(ydoc, base64ToUint8Array(data.updateB64), "apply-remote");
+          } catch (e) {
+            console.error("BC update apply error:", e);
+          }
+        } else if (data.type === "awareness" && data.awarenessB64) {
+          try {
+            applyAwarenessUpdate(
+              awareness,
+              base64ToUint8Array(data.awarenessB64),
+              "supabase-awareness"
+            );
+          } catch (e) {
+            console.error("BC awareness apply error:", e);
+          }
         }
       };
     } catch (err) {
-      console.warn("BroadcastChannel not supported in this environment:", err);
+      console.warn("BroadcastChannel not supported:", err);
     }
 
-    // Channel 2: Load initial room data and existing updates from server
-    let sseSource: EventSource | null = null;
+    const REMOTE_ORIGINS = new Set([
+      "bc",
+      "supabase",
+      "server-poll",
+      "server-init",
+      "apply-remote",
+    ]);
+    const isRemoteOrigin = (origin: unknown) =>
+      typeof origin === "string" && REMOTE_ORIGINS.has(origin);
 
+    const postLocalUpdate = (update: Uint8Array, origin: unknown) => {
+      const b64 = uint8ArrayToBase64(update);
+
+      // Skip the transport we received it from
+      if (bc && origin !== "bc") {
+        try {
+          bc.postMessage({ type: "update", updateB64: b64, sender: clientIdRef.current });
+        } catch {
+          // ignore
+        }
+      }
+
+      if (origin !== "supabase") {
+        broadcastEvent(channelRef.current, "yjs-update", {
+          updateB64: b64,
+          sender: clientIdRef.current,
+        });
+      }
+
+      // Persist local edits (local edits, initial template, template switches)
+      if (!isRemoteOrigin(origin)) {
+        persistUpdate(b64);
+      }
+    };
+
+    const persistUpdate = (b64: string) => {
+      setSyncState("saving");
+      fetch(`/api/rooms/${roomId}/updates`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ updateB64: b64, clientId: clientIdRef.current }),
+      })
+        .then((res) => {
+          if (res.ok) {
+            setSyncState("synced");
+          } else {
+            // Unauthorized here means session expired → back to login
+            if (res.status === 401) {
+              onExit();
+            } else {
+              pendingUpdatesRef.current.push(b64);
+            }
+          }
+        })
+        .catch(() => {
+          pendingUpdatesRef.current.push(b64);
+          if (pendingUpdatesRef.current.length > MAX_PENDING_UPDATES) {
+            pendingUpdatesRef.current.shift();
+          }
+          setSyncState("offline");
+        });
+    };
+
+    // --- Apply an incoming remote delta from any transport --------------------
+    const applyRemoteDelta = (b64: string) => {
+      try {
+        Y.applyUpdate(ydoc, base64ToUint8Array(b64), "apply-remote");
+      } catch (e) {
+        console.error("Failed to apply remote Yjs update:", e);
+      }
+    };
+
+    // --- HTTP fallback transport (works even without Supabase Realtime) -------
+    const applyServerUpdates = (list: Array<{ id: number; updateB64: string }>) => {
+      if (!Array.isArray(list) || list.length === 0) return;
+      for (const upd of list) {
+        const updId = Number(upd.id);
+        if (Number.isFinite(updId) && updId > lastUpdateIdRef.current) {
+          lastUpdateIdRef.current = updId;
+        }
+        try {
+          Y.applyUpdate(ydoc, base64ToUint8Array(upd.updateB64), "apply-remote");
+        } catch (e) {
+          console.error("Error applying server update:", e);
+        }
+      }
+    };
+
+    const pollOnce = async () => {
+      if (disposed) return;
+      try {
+        const res = await fetch(
+          `/api/rooms/${roomId}/poll?since=${lastUpdateIdRef.current}`
+        );
+        if (!res.ok) {
+          if (res.status === 401) {
+            onExit();
+            return;
+          }
+          throw new Error(`poll ${res.status}`);
+        }
+        const data = await res.json();
+
+        const incoming = Array.isArray(data.updates) ? data.updates : [];
+        if (incoming.length > 0) {
+          applyServerUpdates(incoming);
+        }
+
+        // Advance the cursor even when there is nothing to apply (e.g. the only
+        // updates are our own) so we don't re-request the same range forever.
+        const latestId = Number(data.latestId);
+        if (
+          incoming.length === 0 &&
+          Number.isFinite(latestId) &&
+          latestId > lastUpdateIdRef.current
+        ) {
+          lastUpdateIdRef.current = latestId;
+        }
+        if (typeof data.roomName === "string" && data.roomName) {
+          setRoomName((prev) => (prev !== data.roomName ? data.roomName : prev));
+        }
+
+        // Flush pending local updates (that failed to send earlier)
+        if (pendingUpdatesRef.current.length > 0) {
+          const queue = pendingUpdatesRef.current.splice(0);
+          for (const b64 of queue) {
+            persistUpdate(b64);
+          }
+        }
+
+        setConnectionStatus((prev) => (prev === "offline" ? "connected" : prev));
+      } catch (err) {
+        console.warn("Poll failed:", err);
+        setConnectionStatus("offline");
+        setSyncState("offline");
+      }
+    };
+
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    // --- Initial load: fetch room, members, full update log --------------------
     const loadRoom = async () => {
+      setEditorCore({ ytext, awareness });
       setConnectionStatus("connecting");
       try {
         const res = await fetch(`/api/rooms/${roomId}`);
-        if (!res.ok) throw new Error("Failed to load room");
+        if (res.status === 401) {
+          onExit();
+          return;
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.error === "NOT_MEMBER" || data?.error === "NOT_FOUND") {
+            onExit();
+            return;
+          }
+          throw new Error("Failed to load room");
+        }
 
         const data = await res.json();
-        if (data.room?.name) {
-          setRoomName(data.room.name);
+        if (disposed) return;
+
+        if (data.room?.name) setRoomName(data.room.name);
+        if (Array.isArray(data.members)) {
+          setMembers(data.members);
+          membersSigRef.current = (data.members as RoomMember[])
+            .map((m) => `${m.id}:${m.role}:${m.color}`)
+            .join("|");
         }
 
-        // Apply any recorded updates
-        if (Array.isArray(data.updates) && data.updates.length > 0) {
-          ydoc.transact(() => {
-            for (const upd of data.updates) {
-              try {
-                const bytes = base64ToUint8Array(upd.updateB64);
-                Y.applyUpdate(ydoc, bytes, "server-init");
-              } catch (e) {
-                console.error("Error applying update:", e);
-              }
-            }
-          }, "server-init");
-        }
+        applyServerUpdates(data.updates || []);
 
-        // If doc is still empty, populate with snapshot or default template
-        if (ytext.toString().trim().length === 0) {
-          const initialContent = data.room?.snapshot || DEFAULT_LATEX_CODE;
+        if (ytext.length === 0) {
           ydoc.transact(() => {
-            ytext.insert(0, initialContent);
+            ytext.insert(0, DEFAULT_LATEX_CODE);
           }, "init");
         }
 
+        // Initial word count for the loaded document
+        const initialWords = ytext.toString().trim().split(/\s+/).filter(Boolean).length;
+        setWordCount(initialWords);
+
         setConnectionStatus("connected");
-
-        // Connect SSE for server push updates
-        sseSource = new EventSource(`/api/rooms/${roomId}/events`);
-
-        sseSource.addEventListener("update", (ev) => {
-          try {
-            const parsed = JSON.parse(ev.data);
-            if (parsed.clientId !== clientIdRef.current && parsed.updateB64) {
-              const bytes = base64ToUint8Array(parsed.updateB64);
-              Y.applyUpdate(ydoc, bytes, "server-sse");
-            }
-          } catch (e) {
-            console.error("Error parsing SSE update:", e);
-          }
-        });
-
-        sseSource.onerror = () => {
-          setConnectionStatus("connecting");
-        };
-
-        sseSource.onopen = () => {
-          setConnectionStatus("connected");
-        };
+        pollTimer = setInterval(pollOnce, POLL_INTERVAL_MS);
       } catch (err) {
         console.warn("Could not connect to server, falling back to local cache:", err);
         setConnectionStatus("offline");
         setSyncState("offline");
 
-        // Try restoring from localStorage
         const cached = localStorage.getItem(`texspace_cache_${roomId}`);
-        if (ytext.toString().trim().length === 0) {
-          ytext.insert(0, cached || DEFAULT_LATEX_CODE);
+        if (ytext.length === 0) {
+          ydoc.transact(() => ytext.insert(0, cached || DEFAULT_LATEX_CODE), "init");
         }
+        pollTimer = setInterval(pollOnce, POLL_INTERVAL_MS * 2);
       }
     };
 
-    loadRoom();
+    // --- Supabase Realtime channel ---------------------------------------------
+    const rt = joinRoomRealtime(roomId, {
+      onYjsUpdate: ({ updateB64, sender }) => {
+        if (sender === clientIdRef.current) return;
+        applyRemoteDelta(updateB64);
+      },
+      onAwareness: ({ awarenessB64, sender }) => {
+        if (sender === clientIdRef.current) return;
+        try {
+          applyAwarenessUpdate(
+            awareness,
+            base64ToUint8Array(awarenessB64),
+            "supabase-awareness"
+          );
+        } catch (e) {
+          console.error("Awareness decode error:", e);
+        }
+      },
+    });
 
-    // Listen to local Yjs updates and transmit to peers & server
+    // Channel handle for outbound broadcasts (null when Supabase is not configured;
+    // in that case HTTP polling + SSE presence relay cover synchronization)
+    channelRef.current = rt.channel;
+    supabaseReadyRef.current = Boolean(rt.channel);
+
+    // --- Outbound Yjs delta handler ---------------------------------------------
     const handleYdocUpdate = (update: Uint8Array, origin: unknown) => {
-      // Don't echo back updates received from peers
-      if (origin === "broadcast" || origin === "server-sse" || origin === "server-init") {
+      // Do not echo remote-applied updates back
+      if (isRemoteOrigin(origin)) {
         return;
       }
 
-      setSyncState("saving");
-      const b64 = uint8ArrayToBase64(update);
+      postLocalUpdate(update, origin);
 
-      // Send to BroadcastChannel
-      if (bc) {
-        bc.postMessage({
-          type: "update",
-          update: b64,
-          senderId: clientIdRef.current,
-        });
-      }
-
-      // Send to Server
-      fetch(`/api/rooms/${roomId}/updates`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          updateB64: b64,
-          clientId: clientIdRef.current,
-        }),
-      })
-        .then(() => setSyncState("synced"))
-        .catch(() => setSyncState("offline"));
-
-      // Debounce saving full snapshot to cloud & localStorage
+      // Debounced snapshot save to DB + localStorage
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = setTimeout(() => {
         const text = ytext.toString();
-        localStorage.setItem(`texspace_cache_${roomId}`, text);
-
+        try {
+          localStorage.setItem(`texspace_cache_${roomId}`, text);
+        } catch {
+          // quota / privacy mode
+        }
         fetch(`/api/rooms/${roomId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ snapshot: text }),
-        }).catch(() => { });
-      }, 3500);
+        }).catch(() => {});
+      }, 3000);
     };
 
     ydoc.on("update", handleYdocUpdate);
 
-    // Channel 3: Optional Supabase Realtime Provider
-    let sbChannel: ReturnType<NonNullable<ReturnType<typeof createOptionalSupabaseClient>>["channel"]> | null = null;
-    const sbClient = createOptionalSupabaseClient(supabaseConfig);
+    loadRoom();
 
-    if (sbClient) {
-      try {
-        sbChannel = sbClient
-          .channel(`texspace_room_${roomId}`)
-          .on("broadcast", { event: "yjs_update" }, ({ payload }) => {
-            if (payload?.senderId !== clientIdRef.current && payload?.updateB64) {
-              const bytes = base64ToUint8Array(payload.updateB64);
-              Y.applyUpdate(ydoc, bytes, "supabase-broadcast");
-            }
-          })
-          .subscribe();
-      } catch (err) {
-        console.error("Supabase channel subscription error:", err);
+    // --- Lightweight presence transports (cursor + compiling flag) -------------
+    // Primary: Supabase Realtime awareness (position stored in awareness state)
+    const cursorInterval = setInterval(() => {
+      // Periodically re-announce awareness so late joiners see us even if
+      // the initial broadcast was missed (Realtime has no state persistence).
+      const encoded = encodeAwarenessUpdate(awareness, [ydoc.clientID]);
+      const payload = uint8ArrayToBase64(encoded);
+      broadcastEvent(channelRef.current, "awareness", {
+        awarenessB64: payload,
+        sender: clientIdRef.current,
+      });
+      if (bc) {
+        try {
+          bc.postMessage({
+            type: "awareness",
+            awarenessB64: payload,
+            sender: clientIdRef.current,
+          });
+        } catch {
+          // ignore
+        }
       }
+    }, 4000);
+
+    // Fallback presence relay over HTTP/SSE (only without Supabase Realtime)
+    const presenceInterval = setInterval(() => {
+      if (supabaseReadyRef.current) return;
+      const state = awareness.getLocalState();
+      const cursor = (state?.cursor as { anchor: number; head: number } | undefined) || null;
+      fetch(`/api/rooms/${roomId}/presence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          cursor,
+          compiling: isCompilingRef.current,
+        }),
+      }).catch(() => {});
+    }, 1500);
+
+    let sseCleanup: (() => void) | null = null;
+    if (!supabaseReadyRef.current && typeof EventSource !== "undefined") {
+      const sse = new EventSource(`/api/rooms/${roomId}/events`);
+      sse.addEventListener("cursor", (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data);
+          if (!parsed || parsed.userId === userRef.current.id) return;
+          // Reflect remote cursor position into awareness-like state is complex;
+          // the peers list + compiling indicator are updated here instead.
+          setPeers((prev) => {
+            const exists = prev.some((p) => p.id === parsed.userId);
+            if (parsed.compiling === undefined && parsed.cursor === null && !exists) return prev;
+            const next = prev.map((p) =>
+              p.id === parsed.userId
+                ? { ...p, name: parsed.username, color: parsed.color, compiling: Boolean(parsed.compiling) }
+                : p
+            );
+            if (!next.some((p) => p.id === parsed.userId)) {
+              next.push({
+                id: parsed.userId,
+                name: parsed.username,
+                color: parsed.color,
+                colorLight: colorLightFor(parsed.color),
+                compiling: Boolean(parsed.compiling),
+              });
+            }
+            return next;
+          });
+        } catch {
+          // ignore malformed events
+        }
+      });
+      sseCleanup = () => sse.close();
     }
 
+    // --- Cleanup ---------------------------------------------------------------
     return () => {
+      disposed = true;
+      try {
+        // Announces removal of our cursor to peers before tearing down
+        awareness.setLocalState(null);
+      } catch {
+        // ignore
+      }
       ydoc.off("update", handleYdocUpdate);
       awareness.off("change", handleAwarenessChange);
-      if (bc) bc.close();
-      if (sseSource) sseSource.close();
-      if (sbChannel) sbChannel.unsubscribe();
+      awareness.off("update", handleAwarenessUpdate);
+      clearInterval(cursorInterval);
+      clearInterval(presenceInterval);
+      if (pollTimer) clearInterval(pollTimer);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (sseCleanup) sseCleanup();
+      if (rt.cleanup) rt.cleanup();
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      awareness.destroy();
       ydoc.destroy();
+      setEditorCore(null);
+      setConnectionStatus("connecting");
+      ydocRef.current = null;
+      ytextRef.current = null;
+      awarenessRef.current = null;
+      setCompileResult(null);
     };
-  }, [roomId, supabaseConfig]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId]);
 
-  // Update awareness when currentUser changes
+  // Refresh members list periodically (who has access to this room)
+  useEffect(() => {
+    if (!roomId) return;
+
+    const run = async () => {
+      try {
+        const res = await fetch(`/api/rooms/${roomId}/meta`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.room?.name) setRoomName(data.room.name);
+        const list: RoomMember[] = Array.isArray(data.members) ? data.members : [];
+        const sig = list.map((m) => `${m.id}:${m.role}:${m.color}`).join("|");
+        if (sig !== membersSigRef.current) {
+          membersSigRef.current = sig;
+          setMembers(list);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+
+    void run();
+    const timer = setInterval(() => {
+      void run();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [roomId]);
+
+  // Update awareness when the signed-in user changes (e.g. new color in settings)
   useEffect(() => {
     if (!awarenessRef.current) return;
-    awarenessRef.current.setLocalStateField("user", {
-      id: currentUser.id,
-      name: currentUser.name,
-      color: currentUser.color,
-      colorLight: currentUser.colorLight,
-    });
-  }, [currentUser]);
+    awarenessRef.current.setLocalStateField("user", buildLocalUser(user));
 
-  // Compile LaTeX Document
-    // Compile LaTeX Document
+    // Update all remote peers' local awareness of our new metadata:
+    // Local state change triggers the awareness "update" event → broadcast.
+  }, [user, buildLocalUser]);
+
+  // ---------------------------------------------------------------------------
+  // Compilation — strictly local to the user who pressed Compile
+  // ---------------------------------------------------------------------------
   const handleCompile = useCallback(async () => {
-    if (!ytextRef.current || isCompiling) return;
+    if (!ytextRef.current || isCompilingRef.current) return;
 
     const code = ytextRef.current.toString();
     if (!code.trim()) return;
 
     setIsCompiling(true);
+    awarenessRef.current?.setLocalStateField("compiling", true);
 
     try {
       const res = await fetch("/api/compile", {
@@ -337,11 +654,24 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
 
       if (res.ok && contentType.includes("pdf")) {
         const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
+        let url: string;
+        try {
+          url = URL.createObjectURL(blob);
+        } catch {
+          // Fallback for environments with restrictive blob policies
+          const buf = await blob.arrayBuffer();
+          url = `data:application/pdf;base64,${uint8ArrayToBase64(new Uint8Array(buf))}`;
+        }
 
-        setCompileResult({
-          success: true,
-          pdfUrl: url,
+        setCompileResult((prev) => {
+          if (prev?.pdfUrl?.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(prev.pdfUrl);
+            } catch {
+              // ignore
+            }
+          }
+          return { success: true, pdfUrl: url };
         });
 
         setMobileTab("pdf");
@@ -349,16 +679,8 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
         const data = await res.json().catch(() => null);
 
         if (res.ok && (data?.pdfUrl || data?.pdfBase64 || data?.url)) {
-          const url =
-            data.pdfUrl ||
-            data.url ||
-            `data:application/pdf;base64,${data.pdfBase64}`;
-
-          setCompileResult({
-            success: true,
-            pdfUrl: url,
-            log: data.log,
-          });
+          const url = data.pdfUrl || data.url || `data:application/pdf;base64,${data.pdfBase64}`;
+          setCompileResult({ success: true, pdfUrl: url, log: data.log });
           setMobileTab("pdf");
           return;
         }
@@ -384,24 +706,9 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
       setMobileTab("pdf");
     } finally {
       setIsCompiling(false);
+      awarenessRef.current?.setLocalStateField("compiling", false);
     }
-  }, [isCompiling]);
-
-
-  // Auto-compile starter document on initial load (only once)
-  const hasInitialCompiledRef = useRef(false);
-
-  useEffect(() => {
-    if (!roomId || hasInitialCompiledRef.current) return;
-
-    const timer = setTimeout(() => {
-      hasInitialCompiledRef.current = true;
-      handleCompile();
-    }, 1200);
-
-    return () => clearTimeout(timer);
-  }, [roomId]);
-
+  }, []);
 
   // Handle Room Name rename
   const handleRoomNameChange = (newName: string) => {
@@ -411,7 +718,7 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: newName }),
-      }).catch(() => { });
+      }).catch(() => {});
     }
   };
 
@@ -430,7 +737,7 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
     URL.revokeObjectURL(url);
   };
 
-  // Download compiled PDF file
+  // Download compiled PDF file (only exists for the user who compiled)
   const handleDownloadPdf = () => {
     if (!compileResult?.pdfUrl) return;
     const a = document.createElement("a");
@@ -467,13 +774,6 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
     }, "template-switch");
 
     setRoomName(template.name);
-    setTimeout(() => handleCompile(), 300);
-  };
-
-  // Create brand new room
-  const handleCreateNewRoom = () => {
-    const newId = crypto.randomUUID();
-    window.location.href = `/?room=${newId}`;
   };
 
   // Track word count
@@ -482,14 +782,53 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
     setWordCount(words);
   };
 
+  // Cursor tracking → awareness + throttled presence relay
+  const handleCursorChange = useCallback(
+    (line: number, col: number) => {
+      setCursorPos({ line, col });
+      const awareness = awarenessRef.current;
+      if (!awareness) return;
+
+      const view = editorViewRef.current;
+      if (view) {
+        const sel = view.state.selection.main;
+        awareness.setLocalStateField("cursor", { anchor: sel.anchor, head: sel.head });
+      }
+
+      const now = Date.now();
+      if (now - lastCursorSentRef.current >= CURSOR_SEND_THROTTLE_MS) {
+        lastCursorSentRef.current = now;
+        if (!supabaseReadyRef.current && view) {
+          const sel = view.state.selection.main;
+          fetch(`/api/rooms/${roomId}/presence`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clientId: clientIdRef.current,
+              cursor: { anchor: sel.anchor, head: sel.head },
+              compiling: isCompilingRef.current,
+            }),
+          }).catch(() => {});
+        }
+      }
+    },
+    [roomId]
+  );
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0a0a0a] text-neutral-200">
       {/* Top Header */}
       <Header
+        roomId={roomId}
         roomName={roomName}
         onRoomNameChange={handleRoomNameChange}
         peers={peers}
-        currentUser={currentUser}
+        currentUser={{
+          id: user.id,
+          name: user.username,
+          color: user.color,
+          colorLight: colorLightFor(user.color),
+        }}
         connectionStatus={connectionStatus}
         isCompiling={isCompiling}
         onCompile={handleCompile}
@@ -499,48 +838,51 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
         onOpenShare={() => setIsShareOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenTemplates={() => setIsTemplatesOpen(true)}
+        onExit={onExit}
       />
 
       {/* Mobile Tab Switcher */}
-      <div className="flex md:hidden h-9 items-center justify-around border-b border-neutral-800 bg-[#121212] px-2 text-xs font-medium">
+      <div className="flex h-9 items-center justify-around border-b border-neutral-800 bg-[#121212] px-2 text-xs font-medium md:hidden">
         <button
           type="button"
           onClick={() => setMobileTab("editor")}
-          className={`flex-1 py-1.5 text-center transition-colors ${mobileTab === "editor"
-              ? "border-b-2 border-white text-white font-semibold"
+          className={`flex-1 py-1.5 text-center transition-colors ${
+            mobileTab === "editor"
+              ? "border-b-2 border-white font-semibold text-white"
               : "text-neutral-400"
-            }`}
+          }`}
         >
           LaTeX Editor
         </button>
         <button
           type="button"
           onClick={() => setMobileTab("pdf")}
-          className={`flex-1 py-1.5 text-center transition-colors ${mobileTab === "pdf"
-              ? "border-b-2 border-white text-white font-semibold"
+          className={`flex-1 py-1.5 text-center transition-colors ${
+            mobileTab === "pdf"
+              ? "border-b-2 border-white font-semibold text-white"
               : "text-neutral-400"
-            }`}
+          }`}
         >
           PDF Preview & Log
         </button>
       </div>
 
-            {/* Main Split Area */}
+      {/* Main Split Area */}
       <div className="flex flex-1 overflow-hidden">
         {/* Left Pane: CodeMirror LaTeX Editor */}
         <div
-          className={`min-w-0 flex-1 md:w-1/2 flex-col border-r border-neutral-800/80 ${
+          className={`min-w-0 flex-1 flex-col border-r border-neutral-800/80 md:w-1/2 ${
             mobileTab === "editor" ? "flex" : "hidden md:flex"
           }`}
         >
-          <EditorToolbar editorView={editorViewRef.current} />
+          <EditorToolbar editorViewRef={editorViewRef} />
           <div className="flex-1 overflow-hidden">
-            {ytextRef.current && awarenessRef.current ? (
+            {editorCore ? (
               <Editor
-                ytext={ytextRef.current}
-                awareness={awarenessRef.current}
+                ytext={editorCore.ytext}
+                awareness={editorCore.awareness}
                 onCompile={handleCompile}
-                onCursorChange={(line, col) => setCursorPos({ line, col })}
+                onCursorChange={handleCursorChange}
                 onContentChange={handleContentChange}
                 editorViewRef={editorViewRef}
               />
@@ -554,7 +896,7 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
 
         {/* Right Pane: PDF Preview & Compilation Console */}
         <div
-          className={`min-w-0 flex-1 md:w-1/2 flex-col ${
+          className={`min-w-0 flex-1 flex-col md:w-1/2 ${
             mobileTab === "pdf" ? "flex" : "hidden md:flex"
           }`}
         >
@@ -567,11 +909,15 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
         </div>
       </div>
 
-
       {/* Footer */}
       <Footer
         peers={peers}
-        currentUser={currentUser}
+        currentUser={{
+          id: user.id,
+          name: user.username,
+          color: user.color,
+          colorLight: colorLightFor(user.color),
+        }}
         syncState={syncState}
         cursorPos={cursorPos}
         wordCount={wordCount}
@@ -582,29 +928,40 @@ const [peers, setPeers] = useState<UserPresence[]>([]);
         isOpen={isShareOpen}
         onClose={() => setIsShareOpen(false)}
         roomId={roomId}
-        onCreateNewRoom={handleCreateNewRoom}
-        peersCount={peers.length}
+        roomName={roomName}
+        members={members}
+        onExit={onExit}
       />
 
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
-        currentUser={currentUser}
-        onUpdateUser={(updated) => {
-          setCurrentUser(updated);
-          saveUser(updated);
+        user={user}
+        onUpdateUser={async (color) => {
+          try {
+            const res = await fetch("/api/auth/me", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ color }),
+            });
+            const data = await res.json().catch(() => null);
+            if (res.ok && data?.user) {
+              onUserUpdated(data.user as AuthUser);
+            }
+          } catch {
+            // ignore
+          }
         }}
-        supabaseConfig={supabaseConfig}
-        onUpdateSupabaseConfig={(updated) => {
-          setSupabaseConfig(updated);
-          saveSupabaseConfig(updated);
-        }}
+        roomId={roomId}
       />
 
       <TemplatesModal
         isOpen={isTemplatesOpen}
         onClose={() => setIsTemplatesOpen(false)}
-        onSelectTemplate={handleSelectTemplate}
+        onSelectTemplate={(t) => {
+          handleSelectTemplate(t);
+          setIsTemplatesOpen(false);
+        }}
       />
     </div>
   );

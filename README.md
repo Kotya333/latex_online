@@ -1,131 +1,143 @@
 # TeXSpace — Collaborative Real-Time LaTeX Editor
 
-**TeXSpace** is a modern, lightweight, collaborative online LaTeX editor. It provides real-time multi-user editing powered by **Yjs CRDTs**, live color-coded cursors, instant PDF compilation preview, room-isolated cloud persistence, and a sleek monochrome dark UI.
+**TeXSpace** is a collaborative online LaTeX editor: sign in with a username + password, open a project room (by link or short room code), and edit together in real time — with **colored cursors and usernames** of collaborators, live document sync (Yjs CRDT), and **per-user PDF compilation** (the PDF is built only for the person who presses **Compile**).
 
 ---
 
-## 1. Key Features
+## 1. What's new in v2
 
-- **Instant Rooms & Unique URLs:** Create a document room with one click (`/?room=UUID`). Share the URL with colleagues — no registration or account required.
-- **Real-Time Collaborative Editing:** Powered by **Yjs CRDTs**. Simultaneous keystrokes merge deterministically without overwriting.
-- **Color-Coded Cursors & Presence:** View other users' live typing positions and floating name tags inside CodeMirror 6.
-- **Instant PDF Compilation:** One-click compile button or `Ctrl+Enter` shortcut. High-quality PDF rendered directly on the right split pane.
-- **Error Log Parser & Jump to Line:** Syntax errors are parsed with exact line numbers and an interactive "Jump" button that focuses CodeMirror on the offending line.
-- **Cloud & Local Persistence:**
-  - Built-in PostgreSQL backend with Drizzle ORM.
-  - Pluggable **Supabase** support (with secure RLS and Realtime publication).
-  - Local browser storage / IndexedDB fallback so work is never lost if disconnected.
-- **Sleek Monochrome Dark Design:** Distraction-free typography, minimal borders, and fast workflow shortcuts.
-- **Quick Macro Toolbar & Templates:** One-click buttons for `\section`, `\begin{equation}`, fractions, matrices, integrals, plus starter templates (Article, Math Notes, Beamer Presentation, Formula Cheatsheet).
-- **Export Options:** Download `.tex` source, download `.pdf`, or export the entire project as a `.zip` archive.
+| Area | What changed |
+|---|---|
+| **Accounts** | Username + password registration and login. Passwords hashed with bcrypt, sessions stored server-side (only SHA-256 of the cookie token in DB), httpOnly cookie `texspace_session`. No email confirmation needed. |
+| **Real-time cursors + names** | Awareness (cursor position, username, color) is broadcast through **Supabase Realtime Broadcast** — collaborators see each other's colored carets with a name tag, and live text edits (Yjs deltas) propagate instantly. |
+| **Per-user compilation** | Pressing **Compile** (or `Ctrl+Enter`) builds a PDF **only for you**. The response is `Cache-Control: no-store`, the PDF object lives in your browser (blob URL) and is never shared with other room members. The auto-compile on open was removed (it burned compiler quota). Other users only see a small spinner on your avatar while you compile. |
+| **Smart project entry** | Every room has a short human-friendly **code** (e.g. `k7m2p9qx`). You can: log in and pick a project on the dashboard, paste a code, or open `/ ?room=<code>` link (auto-joins; if the room doesn't exist, offers to create it with that exact code). URL input and `?room=` fragments are normalized automatically. |
+| **Dashboard** | "Your projects" — cards with name, members count, owner, last activity. Create project / join by code / sign out. |
+| **Security** | All data APIs require a session + room membership. RLS is enabled in Postgres with deny-by-default (no `anon` access to tables). |
+| **Transport resilience** | Primary realtime: Supabase Realtime Broadcast. Fallback: HTTP polling every 2.5 s (works even without Supabase creds) + SSE presence relay on single-process hosts. |
 
 ---
 
-## 2. Technical Audit & Previous Bug Resolutions
-
-| Issue # | Previous Defect | Root Cause | TeXSpace Fix |
-|---|---|---|---|
-| **#1** | `The requested module does not provide an export named 'latex'` / `stex is not a function` | Attempted to import `latex` or treat legacy parser `stex` as a function from CDN. | Used `@codemirror/legacy-modes/mode/stex` wrapped inside `@codemirror/language`'s `StreamLanguage.define(stex)`. Verified and bundled via npm. |
-| **#2** | `Yjs was already imported. This breaks constructor checks...` | Mismatched unbundled CDN versions imported two separate copies of `yjs`. | Single unified `yjs` package bundled cleanly in `package.json`, shared across `y-codemirror.next`, awareness, and providers. |
-| **#3** | Blank page on startup | Uncaught top-level script errors halted the browser engine. | Replaced loose CDN script tags with structured Next.js TypeScript client components with error boundaries and strict type checking. |
-| **#4** | Insecure Supabase RLS | `USING (true)` allowed any anonymous visitor to run `SELECT *` and dump all rooms. | Replaced with strict room-level data isolation, explicit `room_id` filtering, and secure RPC helper functions (`texspace_append_update`, `texspace_get_updates`). |
-| **#5** | Compiler reliability | Unknown compiler health or CORS restrictions. | Implemented `/api/compile` proxy to `https://latex.ytotech.com/builds/sync` with automated error log parsing and clean line-number extraction. |
-
----
-
-## 3. Architecture
+## 2. Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      TeXSpace Client                        │
-│  ┌────────────────────────┐      ┌───────────────────────┐  │
-│  │   CodeMirror 6 Editor  │      │    PDF Viewer & Log   │  │
-│  │   - stex StreamLang    │      │    - High-res iframe  │  │
-│  │   - yCollab Extension  │      │    - Zoom & Download  │  │
-│  │   - Live Remote Carets │      │    - Jump to Error Ln │  │
-│  └───────────┬────────────┘      └───────────▲───────────┘  │
-│              │                               │              │
-│       Yjs Document / CRDT                    │              │
-│       Awareness (Presence)                   │              │
-└──────────────┬───────────────────────────────┼──────────────┘
-               │                               │
-        Realtime Sync                          │
-  ┌────────────┴────────────┐                  │
-  │  1. Local BroadcastCh   │                  │
-  │  2. Server SSE Stream   │                  │
-  │  3. Supabase Realtime   │                  │
-  └────────────┬────────────┘                  │
-               │                               │
-┌──────────────▼───────────────────────────────┴──────────────┐
-│                    Next.js Backend API                      │
-│  - /api/rooms/[roomId] (Room metadata & updates)            │
-│  - /api/rooms/[roomId]/updates (Yjs binary delta append)    │
-│  - /api/rooms/[roomId]/events (Server-Sent Events pubsub)   │
-│  - /api/compile (LaTeX compilation proxy & log parser)      │
-│  - /api/export-zip (Full source code project archive)       │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-┌──────────────────────────────▼──────────────────────────────┐
-│                     PostgreSQL / Supabase                   │
-│  - texspace_rooms (id, name, snapshot, timestamps)          │
-│  - texspace_updates (id, room_id, update_b64, timestamps)   │
-│  - Composite Index (room_id, id) for sub-millisecond range  │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                         TeXSpace Client                          │
+│  AuthScreen → Dashboard → TeXSpaceApp (room)                     │
+│  ┌──────────────────────────┐   ┌─────────────────────────────┐  │
+│  │ CodeMirror 6 + stex      │   │ PDF Viewer (local to you)   │  │
+│  │ yCollab (cursors+names)  │   │ Compile Log + Jump to line  │  │
+│  └────────────┬─────────────┘   └──────────────▲──────────────┘  │
+│               │ Yjs Doc / Awareness             │ blob URL       │
+└───────────────┼─────────────────────────────────┼────────────────┘
+                │                                 │
+   ┌────────────▼─────────────┐        ┌──────────┴───────────┐
+   │ Supabase Realtime        │        │ /api/compile         │
+   │ Broadcast: yjs-update,   │        │ (ytotech → latexonl. │
+   │ awareness (cursors)      │        │  fallback on quota)  │
+   └──────────────────────────┘        └──────────────────────┘
+                │ fallback
+   ┌────────────▼────────────────────────────────────────────────┐
+   │ Next.js API (Vercel) — session cookie auth + membership      │
+   │ /api/auth/{register,login,logout,me}                         │
+   │ /api/rooms            (list / create)                        │
+   │ /api/rooms/join       (preview / join by code)               │
+   │ /api/rooms/[id]       (room + members + update log; PATCH)   │
+   │ /api/rooms/[id]/updates   (append Yjs delta; ?since=)        │
+   │ /api/rooms/[id]/poll      (since → new deltas + latestId)    │
+   │ /api/rooms/[id]/meta      (light poll: name + members)       │
+   │ /api/rooms/[id]/events    (SSE, single-process hosts only)   │
+   │ /api/rooms/[id]/presence  (SSE cursor relay fallback)        │
+   │ /api/export-zip?room=     (zip of .tex + README)             │
+   └──────────────┬───────────────────────────────────────────────┘
+                  │
+   ┌──────────────▼───────────────────────────────────────────────┐
+   │ PostgreSQL (Supabase)                                         │
+   │  texspace_users(id, username, password_hash, color)           │
+   │  texspace_sessions(token_hash, user_id, expires_at)           │
+   │  texspace_rooms(id /* short code */, name, snapshot, owner_id)│
+   │  texspace_members(room_id, user_id, role)                     │
+   │  texspace_updates(id, room_id, update_b64, client_id)         │
+   └───────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 4. Supabase Setup Instructions
+## 3. Setup / Deployment (Vercel + Supabase)
 
-If you wish to use your own Supabase project:
+1. **Database schema** — Supabase Dashboard → **SQL Editor** → paste the entire `supabase.sql` → **Run**.
+   - The script creates all tables and is **idempotent**.
+   - If you already have the old v1 schema (`uuid` ids), the script **migrates it in place** (converts `id`/`room_id` to `varchar(64)`, drops the old permissive policies, removes the old `security definer` RPCs). Old rooms are kept.
+2. **Environment variables** — in Vercel: *Project → Settings → Environment Variables*:
 
-1. Open your **Supabase Dashboard** -> **SQL Editor**.
-2. Open the file `supabase.sql` included in this repository.
-3. Paste the contents into the SQL Editor and click **Run**.
-   - This creates `texspace_rooms` and `texspace_updates`.
-   - Configures secure Row Level Security (RLS).
-   - Adds the table to `supabase_realtime` publication.
-4. In TeXSpace, click **Settings (gear icon)** in the top bar:
-   - Enter your **Project URL** (e.g. `https://your-project.supabase.co`).
-   - Enter your **Publishable Key** (starts with `sb_publishable_` or anon key).
-   - Toggle **Enable** and click **Save Changes**.
-5. TeXSpace will now mirror updates to your Supabase cloud database in real time!
+   | Variable | Where to find it |
+   |---|---|
+   | `DATABASE_URL` | Supabase Dashboard → **Connect** → *Session pooler* (recommended for Vercel) or *Direct connection*: `postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres` |
+   | `NEXT_PUBLIC_SUPABASE_URL` | Project Settings → API → `https://<project-ref>.supabase.co` |
+   | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Project Settings → API → anon / publishable key |
 
----
+   After adding env vars, **redeploy** (Vercel → Deployments → ⋯ → Redeploy). The `NEXT_PUBLIC_*` vars are inlined at build time; without them the app still works (text sync falls back to polling), but live cursors require them.
+3. Push to the GitHub repo connected to Vercel — it builds automatically (`next build`).
 
-## 5. Publishing to GitHub Pages / Static Hosting
-
-If you want to host strictly as a static single-page application on GitHub Pages:
-1. TeXSpace client connects directly to Supabase via its publishable key and to the compilation service.
-2. In `next.config.ts`, you can configure `output: 'export'`.
-3. In GitHub Repository -> Settings -> Pages, select GitHub Actions or `gh-pages` branch.
-4. For full production features with automated Server-Sent Events and server-side compile proxying, deploy with one click to Vercel, Netlify, or any Docker/Node.js host.
-
----
-
-## 6. Running Locally
+### Local development
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Push database schema to local PostgreSQL
+cp .env.example .env.local   # fill DATABASE_URL, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY
+# Either run supabase.sql in your Supabase SQL Editor, or push the Drizzle schema:
 npx drizzle-kit push
-
-# 3. Start development server
-npm run dev
-
-# 4. Open in browser
-http://localhost:3000
+npm run dev                  # http://localhost:3000
 ```
 
 ---
 
-## 7. Keyboard Shortcuts
+## 4. How collaboration works
 
-- `Ctrl + Enter` (or `Cmd + Enter` on macOS): **Compile LaTeX Document**
-- `Tab`: **Indent Selection**
-- `Shift + Tab`: **Dedent Selection**
-- `Ctrl + F`: **Search Document**
-- `Ctrl + Z`: **Undo**
-- `Ctrl + Y`: **Redo**
+- **Text sync**: Yjs CRDT (`Y.Text("codemirror")`). Local edits are persisted to `texspace_updates` and broadcast over Supabase Realtime (`yjs-update`); remote deltas are applied without echo. HTTP polling (`/poll?since=`) guarantees delivery even if Realtime is unavailable or you are offline-then-online.
+- **Cursors & names**: Yjs *awareness* (`y-protocols/awareness`) is encoded with `encodeAwarenessUpdate` and broadcast as `awareness` events. `y-codemirror.next` renders each remote selection/karat colored with `user.color` and tagged with `user.name`. State is periodically re-announced (every 4 s) so late joiners see everyone; when a tab closes, its cursor disappears immediately.
+- **Membership**: the first user to open a link creates the room and becomes `owner`; anyone who opens the link (or types the code) and is signed in joins as `editor`. Members are listed in the Share modal.
+- **Compilation is local**: nothing about PDFs is written to the DB or broadcast. Only the "compiling…" flag is shown on your avatar to others.
+
+---
+
+## 5. Keyboard shortcuts
+
+- `Ctrl + Enter` (or `Cmd + Enter`): compile the document (for you)
+- `Ctrl + F`: search · `Tab / Shift+Tab`: indent · `Ctrl+Z / Ctrl+Y`: undo/redo
+- Click the room code chip in the header to copy it; *Share* opens link + members.
+
+---
+
+## 6. API summary
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /api/auth/register` | — | `{username, password}` → creates account + session cookie |
+| `POST /api/auth/login` | — | `{username, password}` → session cookie |
+| `POST /api/auth/logout` | cookie | destroys session |
+| `GET /api/auth/me` | cookie | current user |
+| `PATCH /api/auth/me` | cookie | `{color}` — cursor color |
+| `GET /api/rooms` | cookie | my projects |
+| `POST /api/rooms` | cookie | `{name?, code?}` → create room |
+| `GET /api/rooms/join?code=` | cookie | preview room + membership |
+| `POST /api/rooms/join` | cookie | `{code}` → join room |
+| `GET /api/rooms/[id]` | member | room + members + full update log |
+| `PATCH /api/rooms/[id]` | member | `{name?, snapshot?}` |
+| `GET /api/rooms/[id]/updates?since=` | member | update log |
+| `POST /api/rooms/[id]/updates` | member | append Yjs delta |
+| `GET /api/rooms/[id]/poll?since=` | member | new deltas + latestId + roomName |
+| `GET /api/rooms/[id]/meta` | member | name + members (light poll) |
+| `POST /api/rooms/[id]/presence` | cookie | cursor relay for SSE fallback |
+| `GET /api/rooms/[id]/events` | member | SSE stream (single-process hosts) |
+| `POST /api/compile` | — | `{code}` → PDF bytes or `{log, issues}` |
+| `GET /api/export-zip?room=` | member | ZIP with `.tex` + README |
+| `GET /api/health` | — | DB ping |
+
+---
+
+## 7. Notes & limits
+
+- Sessions last 90 days per device; passwords are bcrypt(10).
+- Update log is append-only (no compaction yet) — for large long-lived documents consider periodic snapshot + prune.
+- `GET /api/compile` depends on the public LaTeX compile services (ytotech, with latexonline.cc fallback on quota); if both are down you get a parsed error log.
+- Supabase Realtime Broadcast works on the free plan; no table publication is required.

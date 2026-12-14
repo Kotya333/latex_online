@@ -21,3 +21,6 @@ yarn-error.log*
 
 # env files
 .env*
+
+# ts build info
+*.tsbuildinfo
