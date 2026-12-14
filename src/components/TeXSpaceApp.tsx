@@ -509,8 +509,8 @@ export default function TeXSpaceApp({
     // Fallback presence relay over HTTP/SSE (only without Supabase Realtime)
     const presenceInterval = setInterval(() => {
       if (supabaseReadyRef.current) return;
-      const state = awareness.getLocalState();
-      const cursor = (state?.cursor as { anchor: number; head: number } | undefined) || null;
+      const sel = editorViewRef.current?.state.selection.main;
+      const cursor = sel ? { anchor: sel.anchor, head: sel.head } : null;
       fetch(`/api/rooms/${roomId}/presence`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -789,12 +789,13 @@ export default function TeXSpaceApp({
       const awareness = awarenessRef.current;
       if (!awareness) return;
 
-      const view = editorViewRef.current;
-      if (view) {
-        const sel = view.state.selection.main;
-        awareness.setLocalStateField("cursor", { anchor: sel.anchor, head: sel.head });
-      }
+      // NOTE: never write plain numbers into awareness "cursor" — y-codemirror.next
+      // stores Y.RelativePosition objects there and reads them on every render.
+      // Writing {anchor: number, head: number} makes its decorations plugin crash
+      // with "Cannot read properties of undefined (reading 'client')".
+      // Remote cursors are handled by y-codemirror's own awareness integration.
 
+      const view = editorViewRef.current;
       const now = Date.now();
       if (now - lastCursorSentRef.current >= CURSOR_SEND_THROTTLE_MS) {
         lastCursorSentRef.current = now;
