@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { CompileResult } from "@/lib/types";
+import { CompileResult, CompilerEngine } from "@/lib/types";
 import {
   FileText,
   AlertTriangle,
@@ -20,13 +20,23 @@ interface PdfViewerProps {
   isCompiling: boolean;
   onCompile: () => void;
   onJumpToLine?: (line: number) => void;
+  compiler: CompilerEngine;
+  onCompilerChange: (compiler: CompilerEngine) => void;
 }
+
+const ENGINE_OPTIONS: { value: CompilerEngine; label: string; hint: string }[] = [
+  { value: "xelatex", label: "XeLaTeX", hint: "Best for Unicode, Cyrillic and system fonts" },
+  { value: "pdflatex", label: "pdfLaTeX", hint: "Classic engine (fastest, ASCII-oriented)" },
+  { value: "lualatex", label: "LuaLaTeX", hint: "Unicode + Lua scripting support" },
+];
 
 export default function PdfViewer({
   compileResult,
   isCompiling,
   onCompile,
   onJumpToLine,
+  compiler,
+  onCompilerChange,
 }: PdfViewerProps) {
   const [activeTab, setActiveTab] = useState<"preview" | "log">("preview");
   const [zoom, setZoom] = useState<number>(100);
@@ -147,6 +157,25 @@ export default function PdfViewer({
               </a>
             </>
           )}
+
+          <label
+            className="flex items-center space-x-1"
+            title={ENGINE_OPTIONS.find((e) => e.value === compiler)?.hint || "LaTeX engine"}
+          >
+            <select
+              value={compiler}
+              onChange={(e) => onCompilerChange(e.target.value as CompilerEngine)}
+              disabled={isCompiling}
+              aria-label="LaTeX engine"
+              className="h-6 cursor-pointer rounded border border-neutral-800 bg-[#0a0a0a] px-1.5 text-[11px] font-mono text-neutral-300 outline-none hover:border-neutral-700 disabled:opacity-50"
+            >
+              {ENGINE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
 
           <button
             type="button"

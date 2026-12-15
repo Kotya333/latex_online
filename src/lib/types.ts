@@ -38,6 +38,8 @@ export interface ProjectSummary {
   updatedAt: string;
 }
 
+export type CompilerEngine = "xelatex" | "pdflatex" | "lualatex";
+
 export interface CompileIssue {
   line?: number;
   message: string;

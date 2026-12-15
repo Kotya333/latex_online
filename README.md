@@ -10,6 +10,7 @@
 |---|---|
 | **Accounts** | Username + password registration and login. Passwords hashed with bcrypt, sessions stored server-side (only SHA-256 of the cookie token in DB), httpOnly cookie `texspace_session`. No email confirmation needed. |
 | **Real-time cursors + names** | Awareness (cursor position, username, color) is broadcast through **Supabase Realtime Broadcast** — collaborators see each other's colored carets with a name tag, and live text edits (Yjs deltas) propagate instantly. |
+| **XeLaTeX by default** | The compiler engine is now **XeLaTeX** (like `latexmk -xelatex`): full Unicode, Cyrillic text and system fonts work out of the box. Switchable per user in the PDF panel (XeLaTeX / pdfLaTeX / LuaLaTeX), the choice is remembered in the browser. |
 | **Per-user compilation** | Pressing **Compile** (or `Ctrl+Enter`) builds a PDF **only for you**. The response is `Cache-Control: no-store`, the PDF object lives in your browser (blob URL) and is never shared with other room members. The auto-compile on open was removed (it burned compiler quota). Other users only see a small spinner on your avatar while you compile. |
 | **Smart project entry** | Every room has a short human-friendly **code** (e.g. `k7m2p9qx`). You can: log in and pick a project on the dashboard, paste a code, or open `/ ?room=<code>` link (auto-joins; if the room doesn't exist, offers to create it with that exact code). URL input and `?room=` fragments are normalized automatically. |
 | **Dashboard** | "Your projects" — cards with name, members count, owner, last activity. Create project / join by code / sign out. |
@@ -139,5 +140,6 @@ npm run dev                  # http://localhost:3000
 
 - Sessions last 90 days per device; passwords are bcrypt(10).
 - Update log is append-only (no compaction yet) — for large long-lived documents consider periodic snapshot + prune.
-- `GET /api/compile` depends on the public LaTeX compile services (ytotech, with latexonline.cc fallback on quota); if both are down you get a parsed error log.
+- `POST /api/compile` accepts `{ code, compiler }` where `compiler` is `xelatex` (default), `pdflatex` or `lualatex` (unknown values fall back to xelatex). It depends on the public LaTeX compile services (ytotech, with latexonline.cc fallback on quota); if both are down you get a parsed error log.
+- Note for XeLaTeX: `\usepackage[utf8]{inputenc}` is harmless on modern TeX Live, but for Cyrillic/font work prefer `\usepackage{fontspec}` (or `polyglossia`) — no `inputenc`/`fontenc` needed.
 - Supabase Realtime Broadcast works on the free plan; no table publication is required.

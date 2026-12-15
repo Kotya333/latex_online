@@ -18,6 +18,7 @@ import {
   UserPresence,
   RoomMember,
   CompileResult,
+  CompilerEngine,
 } from "@/lib/types";
 import { colorLightFor } from "@/lib/colors";
 import { uint8ArrayToBase64, base64ToUint8Array } from "@/lib/codec";
@@ -65,6 +66,14 @@ export default function TeXSpaceApp({
   const [isCompiling, setIsCompiling] = useState<boolean>(false);
   const [compileResult, setCompileResult] = useState<CompileResult | null>(null);
 
+  // LaTeX engine (default XeLaTeX; remembered per browser)
+  const [compiler, setCompiler] = useState<CompilerEngine>(() => {
+    if (typeof window === "undefined") return "xelatex";
+    const saved = window.localStorage.getItem("texspace_compiler");
+    return saved === "pdflatex" || saved === "lualatex" || saved === "xelatex" ? saved : "xelatex";
+  });
+  const compilerRef = useRef<CompilerEngine>(compiler);
+
   // Mobile layout tab
   const [mobileTab, setMobileTab] = useState<"editor" | "pdf">("editor");
 
@@ -99,7 +108,17 @@ export default function TeXSpaceApp({
   useEffect(() => {
     userRef.current = user;
     isCompilingRef.current = isCompiling;
-  }, [user, isCompiling]);
+    compilerRef.current = compiler;
+  }, [user, isCompiling, compiler]);
+
+  const handleCompilerChange = useCallback((next: CompilerEngine) => {
+    setCompiler(next);
+    try {
+      window.localStorage.setItem("texspace_compiler", next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const buildLocalUser = useCallback((u: AuthUser) => {
     return {
@@ -647,7 +666,7 @@ export default function TeXSpaceApp({
       const res = await fetch("/api/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code, compiler: compilerRef.current }),
       });
 
       const contentType = res.headers.get("content-type") || "";
@@ -906,6 +925,8 @@ export default function TeXSpaceApp({
             isCompiling={isCompiling}
             onCompile={handleCompile}
             onJumpToLine={handleJumpToLine}
+            compiler={compiler}
+            onCompilerChange={handleCompilerChange}
           />
         </div>
       </div>

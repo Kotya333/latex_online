@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
+type CompilerEngine = "xelatex" | "pdflatex" | "lualatex";
+
+const ALLOWED_COMPILERS: CompilerEngine[] = ["xelatex", "pdflatex", "lualatex"];
+const DEFAULT_COMPILER: CompilerEngine = "xelatex";
+
 interface CompileRequest {
   code: string;
   compiler?: string;
@@ -10,6 +15,13 @@ interface CompileRequest {
     path?: string;
     content: string;
   }>;
+}
+
+function normalizeCompiler(value: unknown): CompilerEngine {
+  if (typeof value === "string" && (ALLOWED_COMPILERS as string[]).includes(value)) {
+    return value as CompilerEngine;
+  }
+  return DEFAULT_COMPILER;
 }
 
 interface ParsedIssue {
@@ -70,7 +82,7 @@ async function compileWithLatexOnline(code: string, compiler: string) {
   const baseUrl = "https://latexonline.cc" + "/compile";
   const url = new URL(baseUrl);
   url.searchParams.set("text", code);
-  url.searchParams.set("command", compiler === "xelatex" ? "xelatex" : "pdflatex");
+  url.searchParams.set("command", compiler);
 
   const res = await fetch(url.toString(), { method: "GET" });
   const contentType = res.headers.get("content-type") || "";
@@ -87,7 +99,8 @@ async function compileWithLatexOnline(code: string, compiler: string) {
 export async function POST(req: NextRequest) {
   try {
     const body: CompileRequest = await req.json();
-    const { code, compiler = "pdflatex", resources = [] } = body;
+    const { code, resources = [] } = body;
+    const compiler = normalizeCompiler(body.compiler);
 
     if (!code || typeof code !== "string") {
       return NextResponse.json(
