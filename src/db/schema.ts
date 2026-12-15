@@ -96,7 +96,34 @@ export const updates = pgTable(
   ]
 );
 
+/**
+ * Binary/auxiliary files attached to a room (images, .bib, extra .tex, ...).
+ * Content is Base64 encoded and injected into every compile request.
+ */
+export const files = pgTable(
+  "texspace_files",
+  {
+    id: varchar("id", { length: 32 }).primaryKey(),
+    roomId: varchar("room_id", { length: 64 })
+      .notNull()
+      .references(() => rooms.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 255 }).notNull(),
+    mimeType: varchar("mime_type", { length: 128 }).notNull().default("application/octet-stream"),
+    size: bigint("size", { mode: "number" }).notNull().default(0),
+    dataB64: text("data_b64").notNull(),
+    uploadedBy: varchar("uploaded_by", { length: 64 }).references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("texspace_files_room_id_idx").on(table.roomId),
+    uniqueIndex("texspace_files_room_name_idx").on(table.roomId, table.name),
+  ]
+);
+
 export type UserRecord = typeof users.$inferSelect;
 export type RoomRecord = typeof rooms.$inferSelect;
 export type MemberRecord = typeof members.$inferSelect;
 export type UpdateRecord = typeof updates.$inferSelect;
+export type FileRecord = typeof files.$inferSelect;

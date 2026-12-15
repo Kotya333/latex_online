@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { rooms, members, users } from "@/db/schema";
 import { getAuthUser } from "@/lib/auth";
 import { getMembership, isValidRoomCode } from "@/lib/rooms";
+import { listRoomFiles } from "@/lib/files";
 
 export const dynamic = "force-dynamic";
 
@@ -57,7 +58,22 @@ export async function GET(
       .innerJoin(users, eq(users.id, members.userId))
       .where(eq(members.roomId, roomId));
 
-    return NextResponse.json({ room, members: roomMembers });
+    const roomFiles = await listRoomFiles(roomId);
+
+    return NextResponse.json({
+      room,
+      members: roomMembers,
+      files: roomFiles
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          size: f.size,
+          uploadedBy: f.uploadedBy,
+          createdAt: f.createdAt,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    });
   } catch (err: unknown) {
     console.error("Room meta error:", err);
     return NextResponse.json({ error: "Failed to load room info" }, { status: 500 });

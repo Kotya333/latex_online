@@ -12,6 +12,7 @@ import {
   Hash,
   LogOut,
   Loader2,
+  Paperclip,
 } from "lucide-react";
 
 interface HeaderProps {
@@ -29,6 +30,8 @@ interface HeaderProps {
   onOpenShare: () => void;
   onOpenSettings: () => void;
   onOpenTemplates: () => void;
+  onOpenFiles: () => void;
+  fileCount: number;
   onExit: () => void;
 }
 
@@ -47,6 +50,8 @@ export default function Header({
   onOpenShare,
   onOpenSettings,
   onOpenTemplates,
+  onOpenFiles,
+  fileCount,
   onExit,
 }: HeaderProps) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -207,6 +212,22 @@ export default function Header({
         >
           <LayoutTemplate className="h-3.5 w-3.5 text-neutral-400" />
           <span className="hidden lg:inline">Templates</span>
+        </button>
+
+        {/* Files */}
+        <button
+          type="button"
+          onClick={onOpenFiles}
+          title="Project files (images, .bib, ...)"
+          className="relative flex items-center space-x-1 rounded-md px-2 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-white md:px-2.5"
+        >
+          <Paperclip className="h-3.5 w-3.5 text-neutral-400" />
+          <span className="hidden lg:inline">Files</span>
+          {fileCount > 0 && (
+            <span className="ml-0.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] font-mono leading-none text-neutral-300">
+              {fileCount}
+            </span>
+          )}
         </button>
 
         {/* Share Room */}

@@ -13,12 +13,14 @@ import Footer from "./Footer";
 import ShareModal from "./ShareModal";
 import SettingsModal from "./SettingsModal";
 import TemplatesModal from "./TemplatesModal";
+import FilesModal from "./FilesModal";
 import {
   AuthUser,
   UserPresence,
   RoomMember,
   CompileResult,
   CompilerEngine,
+  RoomFile,
 } from "@/lib/types";
 import { colorLightFor } from "@/lib/colors";
 import { uint8ArrayToBase64, base64ToUint8Array } from "@/lib/codec";
@@ -77,7 +79,12 @@ export default function TeXSpaceApp({
   // Mobile layout tab
   const [mobileTab, setMobileTab] = useState<"editor" | "pdf">("editor");
 
+  // Room files (shared across the room, injected into compilations)
+  const [roomFiles, setRoomFiles] = useState<RoomFile[]>([]);
+  const filesSigRef = useRef<string>("");
+
   // Modals
+  const [isFilesOpen, setIsFilesOpen] = useState<boolean>(false);
   const [isShareOpen, setIsShareOpen] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isTemplatesOpen, setIsTemplatesOpen] = useState<boolean>(false);
@@ -629,6 +636,12 @@ export default function TeXSpaceApp({
           membersSigRef.current = sig;
           setMembers(list);
         }
+        const fileList: RoomFile[] = Array.isArray(data.files) ? data.files : [];
+        const fileSig = fileList.map((f) => `${f.id}:${f.name}:${f.size}`).join("|");
+        if (fileSig !== filesSigRef.current) {
+          filesSigRef.current = fileSig;
+          setRoomFiles(fileList);
+        }
       } catch {
         // ignore transient poll errors
       }
@@ -666,7 +679,7 @@ export default function TeXSpaceApp({
       const res = await fetch("/api/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, compiler: compilerRef.current }),
+        body: JSON.stringify({ code, compiler: compilerRef.current, roomId }),
       });
 
       const contentType = res.headers.get("content-type") || "";
@@ -727,7 +740,7 @@ export default function TeXSpaceApp({
       setIsCompiling(false);
       awarenessRef.current?.setLocalStateField("compiling", false);
     }
-  }, []);
+  }, [roomId]);
 
   // Handle Room Name rename
   const handleRoomNameChange = (newName: string) => {
@@ -858,6 +871,8 @@ export default function TeXSpaceApp({
         onOpenShare={() => setIsShareOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenTemplates={() => setIsTemplatesOpen(true)}
+        onOpenFiles={() => setIsFilesOpen(true)}
+        fileCount={roomFiles.length}
         onExit={onExit}
       />
 
@@ -946,6 +961,26 @@ export default function TeXSpaceApp({
       />
 
       {/* Modals */}
+      <FilesModal
+        isOpen={isFilesOpen}
+        onClose={() => setIsFilesOpen(false)}
+        roomId={roomId}
+        onFilesChanged={() => {
+          // refresh badge right away after upload/delete
+          fetch(`/api/rooms/${roomId}/files`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (data && Array.isArray(data.files)) {
+                setRoomFiles(data.files);
+                filesSigRef.current = data.files
+                  .map((f: RoomFile) => `${f.id}:${f.name}:${f.size}`)
+                  .join("|");
+              }
+            })
+            .catch(() => {});
+        }}
+      />
+
       <ShareModal
         isOpen={isShareOpen}
         onClose={() => setIsShareOpen(false)}

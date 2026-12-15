@@ -3,6 +3,7 @@ import JSZip from "jszip";
 import { getAuthUser } from "@/lib/auth";
 import { getRoomForMember, isValidRoomCode } from "@/lib/rooms";
 import { DEFAULT_LATEX_CODE } from "@/lib/templates";
+import { listRoomFilesWithContent } from "@/lib/files";
 
 export const dynamic = "force-dynamic";
 
@@ -44,6 +45,13 @@ export async function GET(req: NextRequest) {
 
     const zip = new JSZip();
     zip.file(`${safeName}.tex`, snapshot);
+
+    // Attached room files (images, .bib, ...) — everything needed to compile locally.
+    const attached = await listRoomFilesWithContent(roomId);
+    for (const f of attached) {
+      zip.file(f.name, Buffer.from(f.dataB64, "base64"));
+    }
+
     zip.file(
       "README.txt",
       [
@@ -52,7 +60,10 @@ export async function GET(req: NextRequest) {
         `Exported by: ${user.username}`,
         `Date: ${new Date().toISOString()}`,
         "",
-        "Compile with pdflatex:  pdflatex " + safeName + ".tex",
+        "Compile with XeLaTeX:  latexmk -xelatex -interaction=nonstopmode " + safeName + ".tex",
+        attached.length > 0
+          ? `Attached files (${attached.length}): ` + attached.map((f) => f.name).join(", ")
+          : "No attached files.",
       ].join("\n")
     );
 

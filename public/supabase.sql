@@ -185,6 +185,25 @@ create index if not exists texspace_updates_room_id_id_idx
 create index if not exists idx_texspace_rooms_updated_at
   on public.texspace_rooms (updated_at desc);
 
+
+-- 5b. Файлы комнаты (картинки, .bib, дополнительные .tex и т.п.) --------------
+create table if not exists public.texspace_files (
+  id varchar(32) primary key,
+  room_id varchar(64) not null references public.texspace_rooms(id) on delete cascade,
+  name varchar(255) not null,
+  mime_type varchar(128) not null default 'application/octet-stream',
+  size bigint not null default 0,
+  data_b64 text not null,
+  uploaded_by varchar(64) references public.texspace_users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists texspace_files_room_id_idx
+  on public.texspace_files (room_id);
+
+create unique index if not exists texspace_files_room_name_idx
+  on public.texspace_files (room_id, name);
+
 -- 6. Security: RLS deny-by-default ----------------------------------------------
 -- Приложение обращается к БД из Next.js API под ролью postgres (DATABASE_URL),
 -- поэтому anon/authenticated ключи НЕ должны иметь прямого доступа к таблицам.
@@ -193,6 +212,7 @@ alter table public.texspace_sessions enable row level security;
 alter table public.texspace_rooms enable row level security;
 alter table public.texspace_members enable row level security;
 alter table public.texspace_updates enable row level security;
+alter table public.texspace_files enable row level security;
 
 -- Старые политики v1 уже сняты в разделе 3a (до смены типов колонок).
 -- Политик намеренно нет = доступ только через DB-роль (Next.js API).

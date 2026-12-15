@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isValidRoomCode, getMembership } from "@/lib/rooms";
+import { listRoomFilesWithContent } from "@/lib/files";
+import { getAuthUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -10,11 +13,17 @@ const DEFAULT_COMPILER: CompilerEngine = "xelatex";
 interface CompileRequest {
   code: string;
   compiler?: string;
+  roomId?: string;
   resources?: Array<{
     main?: boolean;
     path?: string;
     content: string;
   }>;
+}
+
+interface RoomFileResource {
+  name: string;
+  dataB64: string;
 }
 
 function normalizeCompiler(value: unknown): CompilerEngine {
@@ -78,7 +87,83 @@ function parseLatexLog(log: string): ParsedIssue[] {
     return true;
   });
 }
-async function compileWithLatexOnline(code: string, compiler: string) {
+/**
+ * Minimal POSIX (ustar) tar writer — lets us send the main .tex plus attached
+ * room files (images, .bib, ...) to latexonline.cc in a single archive.
+ */
+function tarHeader(name: string, size: number): Uint8Array {
+  const header = new Uint8Array(512);
+  const enc = new TextEncoder();
+  const put = (str: string, offset: number) => {
+    const bytes = enc.encode(str);
+    header.set(bytes.subarray(0, 100), offset);
+  };
+  put(name, 0);
+  put("0000644\0", 100);
+  put("0000000\0", 108);
+  put("0000000\0", 116);
+  put(size.toString(8).padStart(11, "0") + "\0", 124);
+  put(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0") + "\0", 136);
+  // checksum: spaces during calculation
+  for (let i = 148; i < 156; i++) header[i] = 0x20;
+  header[156] = 0x30; // '0' = regular file
+  put("ustar\0", 257);
+  put("00", 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i];
+  put(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+  return header;
+}
+
+function buildTar(entries: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  for (const entry of entries) {
+    chunks.push(tarHeader(entry.name, entry.data.length));
+    chunks.push(entry.data);
+    const pad = (512 - (entry.data.length % 512)) % 512;
+    if (pad > 0) chunks.push(new Uint8Array(pad));
+  }
+  chunks.push(new Uint8Array(1024)); // end-of-archive marker
+  const total = chunks.reduce((acc, c) => acc + c.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+async function compileWithLatexOnline(
+  code: string,
+  compiler: string,
+  roomFiles: RoomFileResource[] = []
+) {
+  // With attached files we must send the whole "project" as a tar archive.
+  if (roomFiles.length > 0) {
+    const enc = new TextEncoder();
+    const entries: Array<{ name: string; data: Uint8Array }> = [
+      { name: "main.tex", data: enc.encode(code) },
+    ];
+    for (const f of roomFiles) {
+      entries.push({ name: f.name, data: new Uint8Array(Buffer.from(f.dataB64, "base64")) });
+    }
+    const tar = buildTar(entries);
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(tar)], { type: "application/x-tar" }), "project.tar");
+    const url = new URL("https://latexonline.cc/data");
+    url.searchParams.set("target", "main.tex");
+    url.searchParams.set("command", compiler);
+
+    const res = await fetch(url.toString(), { method: "POST", body: form });
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok && contentType.includes("pdf")) {
+      return { ok: true as const, pdfBuffer: await res.arrayBuffer() };
+    }
+    const errorText = await res.text().catch(() => "");
+    return { ok: false as const, log: errorText };
+  }
+
   const baseUrl = "https://latexonline.cc" + "/compile";
   const url = new URL(baseUrl);
   url.searchParams.set("text", code);
@@ -99,8 +184,17 @@ async function compileWithLatexOnline(code: string, compiler: string) {
 export async function POST(req: NextRequest) {
   try {
     const body: CompileRequest = await req.json();
-    const { code, resources = [] } = body;
+    const { code, resources = [], roomId } = body;
     const compiler = normalizeCompiler(body.compiler);
+
+    // Attached room files (images, .bib, ...) become compile resources.
+    let roomFiles: RoomFileResource[] = [];
+    if (typeof roomId === "string" && isValidRoomCode(roomId)) {
+      const user = await getAuthUser();
+      if (user && (await getMembership(roomId, user.id))) {
+        roomFiles = await listRoomFilesWithContent(roomId);
+      }
+    }
 
     if (!code || typeof code !== "string") {
       return NextResponse.json(
@@ -117,6 +211,10 @@ export async function POST(req: NextRequest) {
           content: code,
         },
         ...resources.filter((r) => !r.main),
+        ...roomFiles.map((f) => ({
+          path: f.name,
+          file: f.dataB64,
+        })),
       ],
     };
 
@@ -146,7 +244,7 @@ export async function POST(req: NextRequest) {
 
     // Если основной сервер превысил квоту — переключаемся на запасной latexonline.cc
     if (errorJson?.error === "QUOTA_EXCEEDED" || upstreamResponse.status === 429) {
-      const fallback = await compileWithLatexOnline(code, compiler);
+      const fallback = await compileWithLatexOnline(code, compiler, roomFiles);
       if (fallback.ok) {
         return new NextResponse(fallback.pdfBuffer, {
           status: 200,

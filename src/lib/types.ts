@@ -53,3 +53,23 @@ export interface CompileResult {
   log?: string;
   issues?: CompileIssue[];
 }
+
+export interface RoomFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  uploadedBy?: string | null;
+  uploadedByName?: string | null;
+  createdAt?: string;
+}
+
+/**
+ * Hard limits for room file uploads.
+ * Vercel caps serverless request bodies at ~4.5 MB and uploads travel as
+ * Base64 JSON (+33%), so 2 MB per file keeps requests safely under the cap.
+ */
+export const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB per file
+export const MAX_FILES_PER_ROOM = 30;
+export const MAX_TOTAL_FILE_BYTES = 8 * 1024 * 1024; // 8 MB per room
+export const MAX_FILE_NAME_LENGTH = 120;
